@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Surge Stack - Free HTML5 Game</title>
+  <meta name="description" content="Play Surge Stack - Stack falling seafloor tiles to build a tower before the accelerating current sweeps them away.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta property="og:title" content="Surge Stack - Free HTML5 Game">
+  <meta property="og:description" content="Tap to flip the ocean current. Stack tiles on your tower. Survive the surge.">
+  <meta property="og:type" content="website">
+  <meta name="theme-color" content="#050d1a">
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #030a18;
+      display: flex; justify-content: center; align-items: center;
+      overflow: hidden; touch-action: none; user-select: none;
+      -webkit-user-select: none; font-family: 'Segoe UI', sans-serif;
+    }
+    #wrap {
+      position: relative;
+      width: min(420px, 100vw);
+      height: min(750px, 100vh);
+    }
+    canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  </style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+'use strict';
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const wrap = document.getElementById('wrap');
+
+// ── Sizing ──────────────────────────────────────────────────────────────────
+let W, H, DPR;
+function resize() {
+  DPR = window.devicePixelRatio || 1;
+  const r = wrap.getBoundingClientRect();
+  W = r.width; H = r.height;
+  canvas.width  = W * DPR;
+  canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ── Constants ────────────────────────────────────────────────────────────────
+const TILE_H        = 28;
+const BASE_W        = 180;
+const NUM_BASE      = 3;
+const SURGE_TOTAL   = 8;   // seconds between surges
+const SURGE_WARN    = 3;   // seconds of warning
+const BASE_FALL     = 105; // px/s initial fall speed
+const BASE_CUR      = 52;  // px/s initial current speed
+const MAX_FALL      = 230;
+const MAX_CUR       = 185;
+
+// ── State ────────────────────────────────────────────────────────────────────
+let state   = 'start';  // 'start' | 'playing' | 'gameover'
+let score   = 0;
+let best    = +localStorage.getItem('surgestack_best') || 0;
+let newBest = false;
+let hue     = 185;
+let shake   = 0;
+
+let tower   = [];   // [{cx, y, w, color}]
+let fall    = null; // {cx, y, w, color}
+
+let curDir  = 1;
+let curSpd  = BASE_CUR;
+let fallVY  = BASE_FALL;
+
+let surgeT     = SURGE_TOTAL;
+let surgePhase = 'idle'; // 'idle'|'warn'|'sweep'|'exit'
+let surgeX     = 0;
+let surgeDir   = 1;
+
+let parts   = [];  // particles
+let flashMsg= null; // {text, col, life}
+let flashAlpha = 0;
+let lastT   = 0;
+
+// ── Input ────────────────────────────────────────────────────────────────────
+function tap() {
+  if (state === 'start')    { init(); return; }
+  if (state === 'gameover') { init(); return; }
+  if (surgePhase === 'sweep') return;
+  curDir *= -1;
+  if (fall) spawnFlipSpark(fall.cx, fall.y + TILE_H / 2);
+}
+canvas.addEventListener('pointerdown', e => { e.preventDefault(); tap(); });
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); tap(); }
+});
+
+// ── Init / Start ─────────────────────────────────────────────────────────────
+function init() {
+  state = 'playing';
+  score = 0; newBest = false;
+  hue   = 185;
+  shake = 0; flashAlpha = 0; flashMsg = null;
+  parts = [];
+  surgeT = SURGE_TOTAL; surgePhase = 'idle';
+  curDir = 1; curSpd = BASE_CUR; fallVY = BASE_FALL;
+
+  tower = [];
+  const baseY = H - 55;
+  for (let i = 0; i < NUM_BASE; i++) {
+    tower.push({ cx: W / 2, y: baseY - i * TILE_H, w: BASE_W, color: nextColor() });
+    hue += 14;
+  }
+  spawnFall();
+}
+
+function nextColor() {
+  return `hsl(${hue % 360},72%,62%)`;
+}
+
+function spawnFall() {
+  const top = tower[tower.length - 1];
+  const wVar = 0.88 + Math.random() * 0.28;
+  const w = Math.min(BASE_W * 1.08, Math.max(50, top.w * wVar));
+  fall = { cx: W / 2, y: -TILE_H * 2, w, color: nextColor() };
+  hue = (hue + 22) % 360;
+}
+
+function towerTopY() {
+  return tower[tower.length - 1].y;
+}
+
+// ── Update ───────────────────────────────────────────────────────────────────
+function update(dt) {
+  if (state !== 'playing') return;
+
+  // Shake decay
+  shake = shake > 0.5 ? shake * 0.78 : 0;
+  flashAlpha = Math.max(0, flashAlpha - dt * 2.5);
+
+  // Particles
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    if (p.type === 'bubble') p.vy -= 55 * dt;
+    else p.vy += 260 * dt;
+    p.life -= p.decay;
+    if (p.life <= 0) parts.splice(i, 1);
+  }
+
+  // Flash message timer
+  if (flashMsg) { flashMsg.life -= dt; if (flashMsg.life <= 0) flashMsg = null; }
+
+  // Surge timer
+  if (surgePhase === 'idle') {
+    surgeT -= dt;
+    if (surgeT <= SURGE_WARN) {
+      surgePhase = 'warn';
+      surgeDir = Math.random() < 0.5 ? 1 : -1;
+      surgeX = surgeDir === 1 ? -90 : W + 90;
+    }
+  } else if (surgePhase === 'warn') {
+    surgeT -= dt;
+    const peel = 1 - surgeT / SURGE_WARN;
+    surgeX = surgeDir === 1 ? -90 + peel * 75 : W + 90 - peel * 75;
+    if (surgeT <= 0) { surgePhase = 'sweep'; surgeX = surgeDir === 1 ? -90 : W + 90; }
+  } else if (surgePhase === 'sweep') {
+    surgeX += surgeDir * W * 2.6 * dt;
+    const crossed = surgeDir === 1 ? surgeX > W * 0.5 : surgeX < W * 0.5;
+    if (crossed) { doSurge(); surgePhase = 'exit'; }
+  } else if (surgePhase === 'exit') {
+    surgeX += surgeDir * W * 2.6 * dt;
+    const done = surgeDir === 1 ? surgeX > W + 130 : surgeX < -130;
+    if (done) {
+      surgePhase = 'idle';
+      surgeT = Math.max(5, SURGE_TOTAL - Math.floor(score / 7) * 0.4);
+    }
+  }
+
+  // Falling tile (paused during sweep)
+  if (fall && surgePhase !== 'sweep') {
+    fall.y  += fallVY * dt;
+    fall.cx += curDir * curSpd * dt;
+    if (fall.y + TILE_H >= towerTopY()) {
+      fall.y = towerTopY() - TILE_H;
+      land();
+    }
+  }
+}
+
+function land() {
+  const top = tower[tower.length - 1];
+  const ol  = Math.max(fall.cx - fall.w / 2, top.cx - top.w / 2);
+  const or_ = Math.min(fall.cx + fall.w / 2, top.cx + top.w / 2);
+  const overlap = or_ - ol;
+
+  if (overlap <= 0) { boom('MISSED!'); return; }
+
+  tower.push({ cx: fall.cx, y: towerTopY() - TILE_H, w: fall.w, color: fall.color });
+  score++;
+
+  curSpd = Math.min(MAX_CUR, BASE_CUR + score * 3.8);
+  fallVY = Math.min(MAX_FALL, BASE_FALL + score * 2.4);
+
+  // Landing particles
+  for (let i = 0; i < 16; i++) {
+    const a   = Math.random() * Math.PI * 2;
+    const spd = 35 + Math.random() * 95;
+    parts.push({
+      type: 'spark',
+      x: fall.cx + (Math.random() - 0.5) * fall.w * 0.8, y: fall.y,
+      vx: Math.cos(a) * spd, vy: Math.sin(a) * spd - 65,
+      life: 1, decay: 0.024 + Math.random() * 0.02,
+      size: 2 + Math.random() * 4, col: fall.color
+    });
+  }
+
+  // Perfect placement bonus
+  const diff = Math.abs(fall.cx - top.cx);
+  if (diff < 14) {
+    flashMsg = { text: 'PERFECT!', col: '#ffd700', life: 1.0 };
+    for (let i = 0; i < 18; i++) {
+      const a = Math.random() * Math.PI * 2;
+      parts.push({
+        type: 'spark',
+        x: fall.cx + (Math.random() - 0.5) * 30, y: fall.y,
+        vx: Math.cos(a) * 120, vy: Math.sin(a) * 120 - 60,
+        life: 1, decay: 0.018, size: 3 + Math.random() * 5, col: '#ffd700'
+      });
+    }
+  }
+
+  fall = null;
+  scrollView();
+  spawnFall();
+}
+
+function scrollView() {
+  if (towerTopY() < H * 0.36) {
+    const shift = H * 0.36 - towerTopY();
+    tower.forEach(t => t.y += shift);
+  }
+}
+
+function doSurge() {
+  let changed = true;
+  while (changed && tower.length > NUM_BASE) {
+    changed = false;
+    for (let i = tower.length - 1; i >= NUM_BASE; i--) {
+      const tile  = tower[i];
+      const below = tower[i - 1];
+      const ol    = Math.max(tile.cx - tile.w / 2, below.cx - below.w / 2);
+      const or_   = Math.min(tile.cx + tile.w / 2, below.cx + below.w / 2);
+      const ovlp  = Math.max(0, or_ - ol);
+      if (ovlp < tile.w * 0.5) {
+        spawnSurgeParticles(tile.cx, tile.y + TILE_H / 2, tile.color);
+        tower.splice(i, 1);
+        for (let j = 1; j < tower.length; j++) tower[j].y = tower[j - 1].y - TILE_H;
+        changed = true;
+        break;
+      }
+    }
+  }
+  flashAlpha = 0.38;
+  if (tower.length < NUM_BASE) { boom('WIPEOUT!'); return; }
+  if (!fall) spawnFall();
+}
+
+function boom(msg) {
+  state = 'gameover';
+  fall  = null;
+  newBest = score > best;
+  if (newBest) { best = score; localStorage.setItem('surgestack_best', best); }
+  shake = 22; flashAlpha = 0.72;
+  for (let i = 0; i < 55; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const s = 80 + Math.random() * 200;
+    parts.push({
+      type: 'spark',
+      x: W / 2 + (Math.random() - 0.5) * 120, y: H / 2 + (Math.random() - 0.5) * 100,
+      vx: Math.cos(a) * s, vy: Math.sin(a) * s - 80,
+      life: 1, decay: 0.011, size: 4 + Math.random() * 9,
+      col: `hsl(${Math.random() * 55 + 5},90%,65%)`
+    });
+  }
+}
+
+// ── Particle helpers ──────────────────────────────────────────────────────────
+function spawnFlipSpark(x, y) {
+  for (let i = 0; i < 6; i++) {
+    const a = Math.random() * Math.PI * 2;
+    parts.push({
+      type: 'spark', x: x + (Math.random()-0.5)*20, y,
+      vx: Math.cos(a)*60, vy: Math.sin(a)*60 - 40,
+      life: 1, decay: 0.05, size: 3, col: '#88ddff'
+    });
+  }
+}
+
+function spawnSurgeParticles(cx, cy, col) {
+  for (let i = 0; i < 18; i++) {
+    parts.push({
+      type: 'spark',
+      x: cx + (Math.random() - 0.5) * 60, y: cy,
+      vx: surgeDir * (90 + Math.random() * 130), vy: -40 - Math.random() * 80,
+      life: 1, decay: 0.016, size: 3 + Math.random() * 6, col: '#44ddff'
+    });
+  }
+}
+
+// ── Draw helpers ──────────────────────────────────────────────────────────────
+function rrect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y); ctx.arcTo(x + w, y,     x + w, y + r,     r);
+  ctx.lineTo(x + w, y + h - r); ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
+  ctx.lineTo(x + r, y + h); ctx.arcTo(x,     y + h, x,     y + h - r, r);
+  ctx.lineTo(x, y + r);     ctx.arcTo(x,     y,     x + r, y,         r);
+  ctx.closePath();
+}
+
+function adjL(col, amt) {
+  return col.replace(/(\d+)%\)/, (_, l) => `${Math.max(0, Math.min(100, +l + amt))}%)`);
+}
+
+function drawTile(cx, y, w, col, alpha) {
+  if (alpha === undefined) alpha = 1;
+  const x = cx - w / 2;
+  ctx.save(); ctx.globalAlpha = alpha;
+  rrect(x, y, w, TILE_H, 5);
+  const tg = ctx.createLinearGradient(x, y, x, y + TILE_H);
+  tg.addColorStop(0, col); tg.addColorStop(1, adjL(col, -22));
+  ctx.fillStyle = tg;
+  ctx.shadowColor = col; ctx.shadowBlur = 10;
+  ctx.fill();
+  // Highlight
+  ctx.shadowBlur = 0; ctx.globalAlpha = alpha * 0.45;
+  ctx.fillStyle = 'rgba(255,255,255,0.18)';
+  rrect(x + 2, y + 2, w - 4, TILE_H * 0.38, 3); ctx.fill();
+  // Border
+  ctx.globalAlpha = alpha * 0.65;
+  ctx.strokeStyle = adjL(col, 18); ctx.lineWidth = 1.2;
+  rrect(x, y, w, TILE_H, 5); ctx.stroke();
+  ctx.restore();
+}
+
+// ── Main draw ─────────────────────────────────────────────────────────────────
+function draw() {
+  const sx = shake ? (Math.random() - 0.5) * shake * 2 : 0;
+  const sy = shake ? (Math.random() - 0.5) * shake     : 0;
+  ctx.save(); ctx.translate(sx, sy);
+
+  // Background
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#030a18'); bg.addColorStop(0.55, '#071525'); bg.addColorStop(1, '#0b1f3a');
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+  // Ambient rays
+  ctx.save(); ctx.globalAlpha = 0.04;
+  for (let i = 0; i < 4; i++) {
+    const rx = W * (i * 0.28 + 0.08);
+    const rg = ctx.createLinearGradient(rx, 0, rx, H * 0.65);
+    rg.addColorStop(0, '#4dd8ff'); rg.addColorStop(1, 'transparent');
+    ctx.fillStyle = rg; ctx.fillRect(rx - 28, 0, 56, H * 0.65);
+  }
+  ctx.restore();
+
+  if (state === 'playing' || state === 'gameover') {
+    drawTower();
+    if (state === 'playing') {
+      drawCurrentIndicator();
+      if (fall) drawFall();
+    }
+    drawParticles();
+    drawSurge();
+    if (state === 'playing') drawHUD();
+    if (flashAlpha > 0) {
+      ctx.fillStyle = `rgba(60,200,255,${flashAlpha * 0.45})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+  }
+
+  if (state === 'start')    drawStart();
+  if (state === 'gameover') drawOver();
+  ctx.restore();
+}
+
+function drawTower() {
+  tower.forEach(t => drawTile(t.cx, t.y, t.w, t.color));
+}
+
+function drawFall() {
+  drawTile(fall.cx, fall.y, fall.w, fall.color, 0.9);
+
+  // Dashed guide line to tower top
+  const topY = towerTopY();
+  ctx.save();
+  ctx.globalAlpha = 0.22; ctx.strokeStyle = fall.color;
+  ctx.lineWidth = 1; ctx.setLineDash([4, 10]);
+  ctx.beginPath();
+  ctx.moveTo(fall.cx, fall.y + TILE_H); ctx.lineTo(fall.cx, topY);
+  ctx.stroke(); ctx.setLineDash([]);
+
+  // Landing zone indicator
+  const top = tower[tower.length - 1];
+  const ol  = Math.max(fall.cx - fall.w / 2, top.cx - top.w / 2);
+  const or_ = Math.min(fall.cx + fall.w / 2, top.cx + top.w / 2);
+  if (or_ > ol) {
+    ctx.globalAlpha = 0.45; ctx.fillStyle = fall.color;
+    ctx.fillRect(ol, topY - 3, or_ - ol, 3);
+  }
+  ctx.restore();
+}
+
+function drawCurrentIndicator() {
+  if (!fall) return;
+  const col = curDir === 1 ? '#4dd8ff' : '#ff88cc';
+  const t   = performance.now() / 1000;
+  const sp  = 58;
+  const midY = (fall.y + TILE_H + towerTopY()) / 2;
+  const off  = ((t * curSpd * 0.38 * curDir) % sp + sp) % sp;
+
+  ctx.save(); ctx.globalAlpha = 0.42;
+  ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineWidth = 1.5;
+  for (let ax = -sp; ax < W + sp; ax += sp) {
+    const x = ((ax + off) % (W + sp) + W + sp) % (W + sp) - sp / 2;
+    const d = curDir;
+    ctx.beginPath();
+    ctx.moveTo(x - d * 10, midY); ctx.lineTo(x + d * 10, midY);
+    ctx.moveTo(x + d * 4, midY - 5); ctx.lineTo(x + d * 10, midY); ctx.lineTo(x + d * 4, midY + 5);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 0.65; ctx.font = 'bold 11px monospace';
+  ctx.textAlign = curDir === 1 ? 'right' : 'left';
+  ctx.fillText(curDir === 1 ? 'CURRENT ▶' : '◀ CURRENT', curDir === 1 ? W - 8 : 8, 88);
+  ctx.restore();
+}
+
+function drawSurge() {
+  if (surgePhase === 'idle') return;
+  const now = performance.now();
+  ctx.save();
+  if (surgePhase === 'warn') {
+    const pulse = 0.28 + Math.sin(now / 190) * 0.14;
+    ctx.globalAlpha = pulse;
+    const eg = surgeDir === 1
+      ? ctx.createLinearGradient(0, 0, 95, 0)
+      : ctx.createLinearGradient(W, 0, W - 95, 0);
+    eg.addColorStop(0, '#4dd8ff'); eg.addColorStop(1, 'transparent');
+    ctx.fillStyle = eg;
+    ctx.fillRect(surgeDir === 1 ? 0 : W - 95, 0, 95, H);
+    ctx.globalAlpha = 0.78;
+    ctx.fillStyle = '#4dd8ff'; ctx.font = 'bold 15px sans-serif'; ctx.textAlign = 'center';
+    ctx.shadowColor = '#4dd8ff'; ctx.shadowBlur = 12;
+    ctx.fillText('⚡ SURGE INCOMING ⚡', W / 2, H * 0.13);
+  } else {
+    const ww = 115;
+    const wg = ctx.createLinearGradient(surgeX - surgeDir * ww, 0, surgeX + surgeDir * ww, 0);
+    wg.addColorStop(0, 'transparent');
+    wg.addColorStop(0.35, 'rgba(77,216,255,0.48)');
+    wg.addColorStop(0.5,  'rgba(190,245,255,0.78)');
+    wg.addColorStop(0.65, 'rgba(77,216,255,0.48)');
+    wg.addColorStop(1, 'transparent');
+    ctx.fillStyle = wg; ctx.fillRect(0, 0, W, H);
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 3; ctx.globalAlpha = 0.85;
+    ctx.beginPath();
+    for (let y = 0; y <= H; y += 4) {
+      const wob = Math.sin(y * 0.13 + now * 0.008) * 7;
+      y === 0 ? ctx.moveTo(surgeX + wob, y) : ctx.lineTo(surgeX + wob, y);
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawParticles() {
+  parts.forEach(p => {
+    ctx.save();
+    ctx.globalAlpha = p.life * 0.9;
+    ctx.fillStyle   = p.col;
+    ctx.shadowColor = p.col; ctx.shadowBlur = 7;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, Math.max(0.5, p.size * p.life), 0, Math.PI * 2);
+    ctx.fill(); ctx.restore();
+  });
+}
+
+function drawHUD() {
+  ctx.save(); ctx.textAlign = 'center';
+
+  // Score box
+  ctx.fillStyle = 'rgba(0,0,0,0.48)';
+  rrect(W / 2 - 58, 10, 116, 55, 9); ctx.fill();
+  ctx.fillStyle = '#ffffff'; ctx.font = 'bold 36px sans-serif';
+  ctx.shadowColor = '#4dd8ff'; ctx.shadowBlur = 14;
+  ctx.fillText(score, W / 2, 50);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#5588aa'; ctx.font = '11px sans-serif';
+  ctx.fillText('BEST ' + best, W / 2, 63);
+
+  // Surge bar
+  const bx = 14, by = H - 32, bw = W - 28, bh = 10;
+  const prog = Math.max(0, Math.min(1, surgeT / SURGE_TOTAL));
+  ctx.fillStyle = 'rgba(0,0,0,0.42)';
+  rrect(bx, by, bw, bh, 5); ctx.fill();
+  const barCol = (surgePhase !== 'idle' || surgeT <= SURGE_WARN) ? '#ff6b6b' : '#4dd8ff';
+  const pulse  = surgePhase !== 'idle' ? 0.65 + Math.sin(performance.now() / 140) * 0.3 : 0.9;
+  ctx.globalAlpha = pulse;
+  ctx.fillStyle = barCol; ctx.shadowColor = barCol; ctx.shadowBlur = 9;
+  rrect(bx, by, bw * prog, bh, 5); ctx.fill();
+  ctx.shadowBlur = 0; ctx.globalAlpha = 1;
+  ctx.fillStyle = '#6688aa'; ctx.font = '10px sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('SURGE', bx, by - 5);
+
+  // Flash message (PERFECT! etc)
+  if (flashMsg && flashMsg.life > 0) {
+    const a = Math.min(1, flashMsg.life * 2);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = flashMsg.col; ctx.font = 'bold 22px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.shadowColor = flashMsg.col; ctx.shadowBlur = 16;
+    ctx.fillText(flashMsg.text, W / 2, H * 0.22);
+  }
+  ctx.restore();
+}
+
+function drawStart() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(3,10,24,0.88)'; ctx.fillRect(0, 0, W, H);
+
+  // Decorative tile preview
+  for (let i = 0; i < 5; i++) {
+    const tw = 90 + i * 18;
+    const ty = H * 0.58 + i * (TILE_H + 2);
+    drawTile(W / 2, ty, tw, `hsl(${185 + i * 20},70%,58%)`, 0.55);
+  }
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#4dd8ff'; ctx.font = 'bold 52px sans-serif';
+  ctx.shadowColor = '#4dd8ff'; ctx.shadowBlur = 28;
+  ctx.fillText('SURGE', W / 2, H * 0.26);
+  ctx.fillStyle = '#ffffff'; ctx.fillText('STACK', W / 2, H * 0.26 + 56);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = '#7aaccc'; ctx.font = '15px sans-serif';
+  ctx.fillText('Tap to flip the ocean current', W / 2, H * 0.26 + 94);
+  ctx.fillText('Stack tiles — survive the surge', W / 2, H * 0.26 + 114);
+
+  const pulse = 0.6 + Math.sin(performance.now() / 500) * 0.4;
+  ctx.globalAlpha = pulse;
+  ctx.fillStyle = '#ffffff'; ctx.font = 'bold 19px sans-serif';
+  ctx.fillText('TAP TO START', W / 2, H * 0.82);
+  ctx.restore();
+}
+
+function drawOver() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(3,10,24,0.9)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+
+  ctx.fillStyle = '#ff6b6b'; ctx.font = 'bold 34px sans-serif';
+  ctx.shadowColor = '#ff6b6b'; ctx.shadowBlur = 20;
+  ctx.fillText('SWEPT AWAY', W / 2, H * 0.30);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = '#ffffff'; ctx.font = 'bold 72px sans-serif';
+  ctx.shadowColor = 'rgba(255,255,255,0.3)'; ctx.shadowBlur = 20;
+  ctx.fillText(score, W / 2, H * 0.45);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = '#6699bb'; ctx.font = '19px sans-serif';
+  ctx.fillText('BEST  ' + best, W / 2, H * 0.53);
+
+  if (newBest && score > 0) {
+    ctx.fillStyle = '#ffd700'; ctx.shadowColor = '#ffd700'; ctx.shadowBlur = 14;
+    ctx.font = 'bold 17px sans-serif';
+    ctx.fillText('✨ NEW BEST ✨', W / 2, H * 0.59);
+    ctx.shadowBlur = 0;
+  }
+
+  const pulse = 0.6 + Math.sin(performance.now() / 500) * 0.4;
+  ctx.globalAlpha = pulse;
+  ctx.fillStyle = '#ffffff'; ctx.font = 'bold 19px sans-serif';
+  ctx.fillText('TAP TO RETRY', W / 2, H * 0.73);
+  ctx.restore();
+}
+
+// ── Loop ──────────────────────────────────────────────────────────────────────
+function loop(ts) {
+  if (!lastT) lastT = ts;
+  const dt = Math.min((ts - lastT) / 1000, 0.05);
+  lastT = ts;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
